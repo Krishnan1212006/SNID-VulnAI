@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     scanner_timeout_sqlmap: int = 1200
     scanner_timeout_gobuster: int = 900
     scanner_timeout_wappalyzer: int = 120
+    scanner_timeout_dig: int = 120
+    scanner_timeout_garak: int = 600
+    scanner_timeout_pyrit: int = 600
+    scanner_timeout_promptfoo: int = 600
+    scanner_timeout_giskard: int = 600
+    scanner_timeout_art: int = 300
 
     # Optional explicit executable paths, resolved INSIDE the scanner runtime (WSL distro on
     # Windows, host PATH on Linux). Example: SCANNER_PATH_NMAP=/usr/local/bin/nmap
@@ -37,6 +43,15 @@ class Settings(BaseSettings):
     scanner_path_wapiti: str | None = None
     scanner_path_sqlmap: str | None = None
     scanner_path_gobuster: str | None = None
+    scanner_path_dig: str | None = None
+    scanner_path_garak: str | None = None
+    scanner_path_promptfoo: str | None = None
+
+    # Phase 2 Assessment Scope & Allowlist Controls
+    # Optional comma-separated global target allowlist (hostnames, wildcard *.domain, IPs, CIDRs).
+    # When non-empty, targets must match BOTH the per-assessment authorized_scope AND this list.
+    assessment_target_allowlist: str = ""
+    assessment_max_concurrency: int = 3
 
     allow_private_targets: bool = False
     lab_mode: bool = False
