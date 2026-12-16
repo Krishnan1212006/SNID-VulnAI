@@ -1,17 +1,18 @@
 """
 dig DNS Intelligence & DNSSEC Collection Adapter (dig_service).
 
-Collects and parses:
-- Standard records: A, AAAA, CNAME, MX, NS, TXT, SOA, CAA, DNSKEY
-- DNSSEC validation query: dig +dnssec TARGET A
+Collects and parses complete website DNS intelligence:
+- Standard records: A, AAAA, CNAME, MX (with priority), NS, TXT, SOA (serial & timing), CAA (flags/tag/value), DNSKEY
+- DNSSEC validation queries: dig +dnssec TARGET A and dig TARGET DS
 - Delegation trace: dig +trace TARGET
+- Email authentication lookups:
+  - DMARC: dig _dmarc.TARGET TXT
+  - DKIM: dig <selector>._domainkey.TARGET TXT ONLY when explicit/discovered selectors are supplied
 - Zone transfer check (AXFR): ONLY when explicitly authorised (scope.authorize_zone_transfer=True)
 
-Resilience & Safety:
-- Executes dig strictly via safe subprocess argument arrays (shell=False).
-- Handles missing records, NXDOMAIN, SERVFAIL, and per-query timeouts without crashing.
-- Normalises actionable DNS security observations (CAA, SPF/DMARC, DNSSEC, AXFR) into
-  20-field AssessmentFinding objects without inventing CVEs.
+Stores the Common dig Result Structure (assessment_id, target_domain, dns_query_type,
+dns_answer, ttl, nameserver, dnssec_status, query_timestamp, raw_response, execution_status, errors)
+plus structured hostname-to-IP resolution summary for downstream Nmap verification.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from app.schemas.assessment import (
     ToolExecutionResult,
 )
 from app.services.mitre_attack import map_finding_to_mitre
+from app.services.redaction import redact_text
 from app.services.tools.base import (
     BaseToolAdapter,
     ToolInputValidationError,
@@ -50,20 +52,65 @@ STANDARD_RECORD_TYPES: Tuple[str, ...] = (
     "CAA",
     "DNSKEY",
 )
+EXTENDED_RECORD_TYPES: Tuple[str, ...] = (*STANDARD_RECORD_TYPES, "DS")
 
 _DIG_VERSION_RE = re.compile(r"DiG\s+([0-9][0-9A-Za-z._-]*)", re.IGNORECASE)
 _HEADER_STATUS_RE = re.compile(r"opcode:\s*[A-Z]+,\s*status:\s*([A-Z0-9_]+)", re.IGNORECASE)
 _FLAGS_RE = re.compile(r";;\s*flags:\s*([^;]+);", re.IGNORECASE)
 _EDNS_FLAGS_RE = re.compile(r"EDNS:\s*version:\s*\d+,\s*flags:\s*([^;]+);", re.IGNORECASE)
 _SERVER_RE = re.compile(r";;\s*SERVER:\s*([^\s#(]+)", re.IGNORECASE)
-_TRACE_HOP_RE = re.compile(r";;\s*Received\s+\d+\s+bytes\s+from\s+([^\s#]+)#\d+\(([^)]+)\)\s+in\s+([0-9.]+)\s*ms", re.IGNORECASE)
+_TRACE_HOP_RE = re.compile(
+    r";;\s*Received\s+\d+\s+bytes\s+from\s+([^\s#]+)#\d+\(([^)]+)\)\s+in\s+([0-9.]+)\s*ms",
+    re.IGNORECASE,
+)
 _RR_LINE_RE = re.compile(r"^(\S+)\s+(\d+)\s+(?:IN|CH|HS)\s+([A-Z0-9]+)\s+(.+)$")
+_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+def _parse_mx_value(val: str) -> Optional[Dict[str, Any]]:
+    parts = val.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        return {"priority": int(parts[0]), "exchange": parts[1].strip()}
+    return None
+
+
+def _parse_soa_value(val: str) -> Optional[Dict[str, Any]]:
+    # Format: mname rname serial refresh retry expire minimum
+    cleaned = val.replace("(", " ").replace(")", " ")
+    parts = cleaned.split()
+    if len(parts) >= 7:
+        try:
+            return {
+                "mname": parts[0],
+                "rname": parts[1],
+                "serial": int(parts[2]),
+                "refresh": int(parts[3]),
+                "retry": int(parts[4]),
+                "expire": int(parts[5]),
+                "minimum_ttl": int(parts[6]),
+            }
+        except ValueError:
+            return {"mname": parts[0], "rname": parts[1], "raw": val}
+    return None
+
+
+def _parse_caa_value(val: str) -> Optional[Dict[str, Any]]:
+    # Format: 0 issue "letsencrypt.org"
+    parts = val.strip().split(None, 2)
+    if len(parts) == 3 and parts[0].isdigit():
+        return {
+            "flags": int(parts[0]),
+            "tag": parts[1].strip().lower(),
+            "value": parts[2].strip().strip('"'),
+        }
+    return None
 
 
 def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[str, Any]:
     """
     Deterministically parse full BIND `dig` output into structured fields:
-    dns_response (RCODE), flags, nameserver, answer records, TTL, and DNSSEC metadata.
+    dns_response (RCODE), flags, nameserver, answer records, MX priority, SOA timing,
+    CAA tags, TTL, and DNSSEC metadata.
     """
     text = (raw_output or "").strip()
     if not text:
@@ -74,6 +121,11 @@ def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[
             "ttl": None,
             "record_values": [],
             "records_detailed": [],
+            "mx_records": [],
+            "soa_record": None,
+            "caa_records": [],
+            "cname_targets": [],
+            "dnssec_status": "unsigned",
             "dnssec_info": {"ad_flag": False, "do_flag": False, "rrsig_present": False, "rrsig_records": []},
             "query_status": "error",
         }
@@ -98,10 +150,14 @@ def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[
     records_detailed: List[Dict[str, Any]] = []
     record_values: List[str] = []
     rrsig_records: List[str] = []
+    mx_records: List[Dict[str, Any]] = []
+    soa_record: Optional[Dict[str, Any]] = None
+    caa_records: List[Dict[str, Any]] = []
+    cname_targets: List[str] = []
     first_ttl: Optional[int] = None
 
-    # Also handle AXFR output which prints bare RR lines without ';; ANSWER SECTION:'
-    is_axfr = query_type.upper() == "AXFR"
+    qtype_upper = query_type.upper()
+    is_axfr = qtype_upper == "AXFR"
     axfr_failed = "transfer failed" in text.lower() or "communications error" in text.lower()
 
     for raw_line in text.splitlines():
@@ -129,19 +185,41 @@ def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[
             r_ttl = int(r_ttl_str)
             if first_ttl is None:
                 first_ttl = r_ttl
-            records_detailed.append(
-                {
-                    "name": r_name,
-                    "ttl": r_ttl,
-                    "type": r_type,
-                    "value": r_val,
-                }
-            )
+
+            rec_entry: Dict[str, Any] = {
+                "name": r_name,
+                "ttl": r_ttl,
+                "type": r_type,
+                "value": r_val,
+            }
+
+            if r_type == "MX":
+                mx_parsed = _parse_mx_value(r_val)
+                if mx_parsed:
+                    rec_entry["priority"] = mx_parsed["priority"]
+                    rec_entry["exchange"] = mx_parsed["exchange"]
+                    mx_records.append(mx_parsed)
+            elif r_type == "SOA":
+                soa_parsed = _parse_soa_value(r_val)
+                if soa_parsed:
+                    soa_record = soa_parsed
+                    rec_entry["soa"] = soa_parsed
+            elif r_type == "CAA":
+                caa_parsed = _parse_caa_value(r_val)
+                if caa_parsed:
+                    caa_records.append(caa_parsed)
+                    rec_entry["caa"] = caa_parsed
+            elif r_type == "CNAME":
+                cname_targets.append(r_val.rstrip("."))
+
+            records_detailed.append(rec_entry)
+
             if r_type == "RRSIG":
                 rrsig_records.append(r_val)
             else:
-                # For specific query_type (e.g. A), keep matching type or CNAME chain values
-                record_values.append(r_val if r_type == query_type.upper() or is_axfr else f"{r_type} {r_val}")
+                record_values.append(r_val if r_type == qtype_upper or is_axfr else f"{r_type} {r_val}")
+
+    mx_records.sort(key=lambda item: item.get("priority", 0))
 
     if is_axfr and axfr_failed:
         rcode = "TRANSFER_FAILED"
@@ -155,12 +233,22 @@ def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[
     else:
         query_status = "completed"
 
+    ad_flag = "ad" in flags
+    rrsig_present = len(rrsig_records) > 0
+    if ad_flag and rrsig_present:
+        dnssec_status = "signed_validated"
+    elif rrsig_present or (qtype_upper in ("DNSKEY", "DS") and len(record_values) > 0):
+        dnssec_status = "signed_rrsig_present"
+    else:
+        dnssec_status = "unsigned"
+
     dnssec_info = {
-        "ad_flag": "ad" in flags,
+        "ad_flag": ad_flag,
         "do_flag": "do" in edns_flags,
-        "rrsig_present": len(rrsig_records) > 0,
+        "rrsig_present": rrsig_present,
         "rrsig_count": len(rrsig_records),
         "rrsig_records": rrsig_records[:10],
+        "status": dnssec_status,
     }
 
     return {
@@ -170,6 +258,11 @@ def parse_dig_output(raw_output: str, query_name: str, query_type: str) -> Dict[
         "ttl": first_ttl,
         "record_values": record_values,
         "records_detailed": records_detailed,
+        "mx_records": mx_records,
+        "soa_record": soa_record,
+        "caa_records": caa_records,
+        "cname_targets": cname_targets,
+        "dnssec_status": dnssec_status,
         "dnssec_info": dnssec_info,
         "query_status": query_status,
     }
@@ -184,6 +277,7 @@ def parse_dig_trace_output(raw_output: str, query_name: str) -> Dict[str, Any]:
             "hops": [],
             "record_values": [],
             "nameserver": None,
+            "dnssec_status": "unsigned",
             "dnssec_info": {"ds_present": False, "rrsig_present": False},
             "query_status": "error",
         }
@@ -229,18 +323,35 @@ def parse_dig_trace_output(raw_output: str, query_name: str) -> Dict[str, Any]:
                 record_values.append(entry)
 
     status = "completed" if (hops or record_values) else "empty"
+    dnssec_status = "signed_rrsig_present" if (ds_present or rrsig_present) else "unsigned"
     return {
         "dns_response": "TRACE_OK" if status == "completed" else "TRACE_INCOMPLETE",
         "hops": hops,
         "record_values": record_values[:30],
         "nameserver": last_server,
+        "dnssec_status": dnssec_status,
         "dnssec_info": {"ds_present": ds_present, "rrsig_present": rrsig_present, "hop_count": len(hops)},
         "query_status": status,
     }
 
 
+def _extract_ip_literals(values: Sequence[str], family: int) -> List[str]:
+    extracted: List[str] = []
+    for raw in values:
+        token = str(raw).strip().split()[-1] if raw else ""
+        try:
+            ip_obj = ipaddress.ip_address(token)
+            if (family == 4 and ip_obj.version == 4) or (family == 6 and ip_obj.version == 6):
+                ip_str = str(ip_obj)
+                if ip_str not in extracted:
+                    extracted.append(ip_str)
+        except ValueError:
+            continue
+    return extracted
+
+
 class DigService(BaseToolAdapter):
-    """Modular dig DNS intelligence and DNSSEC collection adapter."""
+    """Modular dig DNS intelligence, DMARC/DKIM, and DNSSEC collection adapter."""
 
     tool_name = "dig"
     supported_target_types = ("domain", "web_application", "network_host")
@@ -266,11 +377,11 @@ class DigService(BaseToolAdapter):
         super().validate_tool_config(normalized_host, scope, config)
         req_types = config.get("record_types")
         if req_types is not None:
-            allowed = set(STANDARD_RECORD_TYPES)
+            allowed = set(EXTENDED_RECORD_TYPES)
             for rt in req_types:
                 if str(rt).upper() not in allowed:
                     raise ToolInputValidationError(
-                        f"Unsupported DNS record type '{rt}'. Supported: {list(STANDARD_RECORD_TYPES)}"
+                        f"Unsupported DNS record type '{rt}'. Supported: {list(EXTENDED_RECORD_TYPES)}"
                     )
         resolver = config.get("nameserver")
         if resolver is not None:
@@ -279,6 +390,15 @@ class DigService(BaseToolAdapter):
                 ipaddress.ip_address(res_str)
             except ValueError as exc:
                 raise ToolInputValidationError("Custom nameserver must be a valid IPv4 or IPv6 literal.") from exc
+
+        dkim_selectors = config.get("dkim_selectors")
+        if dkim_selectors is not None:
+            if not isinstance(dkim_selectors, list):
+                raise ToolInputValidationError("dkim_selectors must be a list of selector names.")
+            for sel in dkim_selectors[:10]:
+                s_clean = str(sel).strip()
+                if s_clean and not _SELECTOR_RE.match(s_clean):
+                    raise ToolInputValidationError(f"Invalid DKIM selector '{s_clean}'.")
 
     async def check_availability(self) -> ToolAvailabilityStatus:
         binary, use_wsl = self._resolve_execution_mode()
@@ -304,6 +424,46 @@ class DigService(BaseToolAdapter):
             return True
         except ValueError:
             return False
+
+    def _build_observation(
+        self,
+        *,
+        assessment_id: str,
+        target_domain: str,
+        query_type: str,
+        query_name: str,
+        parsed: Dict[str, Any],
+        raw_text: str,
+        duration_ms: float,
+        timed_out: bool = False,
+        error_msg: Optional[str] = None,
+    ) -> DnsQueryObservation:
+        q_status = "timed_out" if timed_out else parsed["query_status"]
+        err_list = [error_msg] if error_msg else []
+        return DnsQueryObservation(
+            assessment_id=assessment_id,
+            target_domain=target_domain,
+            query_type=query_type,
+            dns_query_type=query_type,
+            query_name=query_name,
+            dns_response="TIMEOUT" if timed_out else parsed["dns_response"],
+            record_values=parsed.get("record_values", []),
+            dns_answer=parsed.get("record_values", []),
+            records_detailed=parsed.get("records_detailed", []),
+            mx_records=parsed.get("mx_records", []),
+            soa_record=parsed.get("soa_record"),
+            caa_records=parsed.get("caa_records", []),
+            ttl=parsed.get("ttl"),
+            nameserver=parsed.get("nameserver"),
+            dnssec_status=parsed.get("dnssec_status", "unsigned"),
+            dnssec_info=parsed.get("dnssec_info", {}),
+            query_status=q_status,
+            execution_status=q_status,
+            raw_response=redact_text(raw_text)[:12000],
+            duration_ms=duration_ms,
+            error=error_msg,
+            errors=err_list,
+        )
 
     def _normalize_findings(
         self,
@@ -331,7 +491,7 @@ class DigService(BaseToolAdapter):
                 title=f"DNS Intelligence Summary for {target} ({len(populated)} record categories populated)",
                 description=(
                     f"Collected {len(observations)} DNS intelligence queries via dig across standard record types, "
-                    "DNSSEC validation, and delegation metadata."
+                    "DMARC/DKIM, DNSSEC validation, and delegation metadata."
                 ),
                 category="DNS Intelligence",
                 severity="Informational",
@@ -341,14 +501,17 @@ class DigService(BaseToolAdapter):
                     "populated_record_types": list(populated.keys()),
                     "a_records": by_type.get("A").record_values if "A" in by_type else [],
                     "aaaa_records": by_type.get("AAAA").record_values if "AAAA" in by_type else [],
+                    "cname_records": by_type.get("CNAME").record_values if "CNAME" in by_type else [],
                     "ns_records": by_type.get("NS").record_values if "NS" in by_type else [],
-                    "mx_records": by_type.get("MX").record_values if "MX" in by_type else [],
+                    "mx_records": by_type.get("MX").mx_records if "MX" in by_type else [],
+                    "soa_record": by_type.get("SOA").soa_record if "SOA" in by_type else None,
+                    "caa_records": by_type.get("CAA").caa_records if "CAA" in by_type else [],
                 },
                 affected_component=target,
                 cwe_cve_references=[],
                 owasp_mapping=None,
                 mitre_attack_mapping=mitre_dns,
-                reproduction_steps=[f"Run: dig {target} A AAAA MX NS TXT SOA CAA DNSKEY"],
+                reproduction_steps=[f"Run: dig {target} A AAAA CNAME MX NS TXT SOA CAA DNSKEY"],
                 potential_impact="Public DNS records reveal hosting infrastructure, mail routing, and verification tokens.",
                 remediation="Audit public TXT and subdomain records periodically to remove stale third-party verifications or dangling CNAMEs.",
                 validation_status="Informational",
@@ -358,7 +521,6 @@ class DigService(BaseToolAdapter):
         if is_ip or target in ("localhost", "localhost.localdomain"):
             return findings
 
-        # Check NXDOMAIN on primary A/SOA
         a_obs = by_type.get("A")
         soa_obs = by_type.get("SOA")
         if a_obs and a_obs.query_status == "nxdomain" and (not soa_obs or soa_obs.query_status == "nxdomain"):
@@ -394,36 +556,66 @@ class DigService(BaseToolAdapter):
                 )
             )
 
-        # 2. Mail anti-spoofing SPF check when MX records exist
+        # 2. Mail anti-spoofing SPF & DMARC checks when MX records exist
         mx_obs = by_type.get("MX")
         txt_obs = by_type.get("TXT")
-        if mx_obs and mx_obs.record_values and txt_obs and txt_obs.dns_response == "NOERROR":
-            has_spf = any("v=spf1" in val.lower() for val in txt_obs.record_values)
-            if not has_spf:
+        dmarc_obs = by_type.get("DMARC")
+        if mx_obs and mx_obs.record_values:
+            if txt_obs and txt_obs.dns_response == "NOERROR":
+                has_spf = any("v=spf1" in val.lower() for val in txt_obs.record_values)
+                if not has_spf:
+                    findings.append(
+                        AssessmentFinding(
+                            finding_id=build_finding_id(assessment_id, "dig", f"missing-spf:{target}"),
+                            assessment_id=assessment_id,
+                            target=target,
+                            tool_name="dig",
+                            title=f"Mail-Enabled Domain Missing SPF TXT Policy ({target})",
+                            description=(
+                                f"Domain {target} publishes MX records ({len(mx_obs.record_values)} mail exchangers) "
+                                "but no 'v=spf1' TXT record was observed."
+                            ),
+                            category="Email & DNS Security",
+                            severity="Low",
+                            confidence="High",
+                            confidence_score=86,
+                            evidence={"mx_records": mx_obs.record_values, "txt_records": txt_obs.record_values},
+                            affected_component=f"DNS:{target} (TXT/SPF)",
+                            cwe_cve_references=["CWE-290"],
+                            owasp_mapping="A05:2021 - Security Misconfiguration",
+                            mitre_attack_mapping=mitre_dns,
+                            reproduction_steps=[f"Run: dig {target} MX", f"Run: dig {target} TXT"],
+                            potential_impact="Increases susceptibility of the domain to sender address spoofing and phishing abuse.",
+                            remediation="Publish a restrictive SPF TXT record (e.g. 'v=spf1 ... -all') alongside DKIM and DMARC policies.",
+                            validation_status="Potential",
+                        )
+                    )
+
+            if dmarc_obs and dmarc_obs.query_status in ("empty", "nxdomain"):
                 findings.append(
                     AssessmentFinding(
-                        finding_id=build_finding_id(assessment_id, "dig", f"missing-spf:{target}"),
+                        finding_id=build_finding_id(assessment_id, "dig", f"missing-dmarc:{target}"),
                         assessment_id=assessment_id,
                         target=target,
                         tool_name="dig",
-                        title=f"Mail-Enabled Domain Missing SPF TXT Policy ({target})",
+                        title=f"No DMARC Policy Published at _dmarc.{target}",
                         description=(
-                            f"Domain {target} publishes MX records ({len(mx_obs.record_values)} mail exchangers) "
-                            "but no 'v=spf1' TXT record was observed."
+                            f"Mail-enabled domain {target} has no 'v=DMARC1' TXT record at _dmarc.{target} "
+                            f"(dig status: {dmarc_obs.dns_response})."
                         ),
                         category="Email & DNS Security",
                         severity="Low",
                         confidence="High",
-                        confidence_score=86,
-                        evidence={"mx_records": mx_obs.record_values, "txt_records": txt_obs.record_values},
-                        affected_component=f"DNS:{target} (TXT/SPF)",
+                        confidence_score=87,
+                        evidence={"query": f"dig _dmarc.{target} TXT", "rcode": dmarc_obs.dns_response},
+                        affected_component=f"DNS:_dmarc.{target} (TXT)",
                         cwe_cve_references=["CWE-290"],
                         owasp_mapping="A05:2021 - Security Misconfiguration",
                         mitre_attack_mapping=mitre_dns,
-                        reproduction_steps=[f"Run: dig {target} MX", f"Run: dig {target} TXT"],
-                        potential_impact="Increases susceptibility of the domain to sender address spoofing and phishing abuse.",
-                        remediation="Publish a restrictive SPF TXT record (e.g. 'v=spf1 ... -all') alongside DKIM and DMARC policies.",
-                        validation_status="Potential",
+                        reproduction_steps=[f"Run: dig _dmarc.{target} TXT"],
+                        potential_impact="Receivers lack domain-level enforcement guidance (quarantine/reject) for unauthenticated mail.",
+                        remediation=f"Publish a DMARC record at _dmarc.{target} (e.g. 'v=DMARC1; p=quarantine; rua=mailto:...').",
+                        validation_status="Confirmed",
                     )
                 )
 
@@ -540,9 +732,9 @@ class DigService(BaseToolAdapter):
         commands_executed: List[List[str]] = []
         errors: List[str] = []
         raw_log_sections: List[str] = []
+        dkim_selectors: List[str] = []
 
         if is_ip:
-            # Reverse PTR lookup for IP literal
             q_start = time.perf_counter()
             argv = [binary, "+time=3", "+tries=1", *ns_arg, "-x", target_host]
             res, red_cmd = await self.run_safe_command(
@@ -553,18 +745,16 @@ class DigService(BaseToolAdapter):
             raw_log_sections.append(f"=== PTR (-x {target_host}) ===\n{out_txt}")
             parsed_ptr = parse_dig_output(out_txt, target_host, "PTR")
             observations.append(
-                DnsQueryObservation(
+                self._build_observation(
+                    assessment_id=assessment_id,
+                    target_domain=target_host,
                     query_type="PTR",
                     query_name=target_host,
-                    dns_response=parsed_ptr["dns_response"],
-                    record_values=parsed_ptr["record_values"],
-                    records_detailed=parsed_ptr["records_detailed"],
-                    ttl=parsed_ptr["ttl"],
-                    nameserver=parsed_ptr["nameserver"],
-                    dnssec_info=parsed_ptr["dnssec_info"],
-                    query_status="timed_out" if res.status == "timed_out" else parsed_ptr["query_status"],
+                    parsed=parsed_ptr,
+                    raw_text=out_txt,
                     duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
-                    error=res.error if res.status in ("failed", "timed_out") and not out_txt else (err_txt or None),
+                    timed_out=(res.status == "timed_out"),
+                    error_msg=res.error if res.status in ("failed", "timed_out") and not out_txt else (err_txt or None),
                 )
             )
         else:
@@ -572,12 +762,16 @@ class DigService(BaseToolAdapter):
                 str(r).upper() for r in (cfg.get("record_types") or STANDARD_RECORD_TYPES)
             ]
             include_dnssec = bool(cfg.get("include_dnssec", True))
-            include_trace = bool(cfg.get("include_trace", True)) and target_host not in (
-                "localhost",
-                "localhost.localdomain",
-            )
+            is_local_alias = target_host in ("localhost", "localhost.localdomain")
+            include_trace = bool(cfg.get("include_trace", True)) and not is_local_alias
+            include_dmarc = bool(cfg.get("include_dmarc", cfg.get("record_types") is None)) and not is_local_alias
+            dkim_selectors = [
+                str(s).strip()
+                for s in (cfg.get("dkim_selectors") or [])
+                if str(s).strip() and _SELECTOR_RE.match(str(s).strip())
+            ][:8]
 
-            # 1. Standard record queries
+            # 1. Standard record queries (A, AAAA, CNAME, MX, NS, TXT, SOA, CAA, DNSKEY)
             for rtype in record_types:
                 if cancel_event and cancel_event.is_set():
                     break
@@ -590,33 +784,18 @@ class DigService(BaseToolAdapter):
                 out_txt, err_txt = self.decode_result_streams(res)
                 raw_log_sections.append(f"=== dig {target_host} {rtype} ===\n{out_txt}")
 
-                if res.status == "timed_out":
-                    observations.append(
-                        DnsQueryObservation(
-                            query_type=rtype,
-                            query_name=target_host,
-                            dns_response="TIMEOUT",
-                            query_status="timed_out",
-                            duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
-                            error=res.error,
-                        )
-                    )
-                    continue
-
                 parsed_q = parse_dig_output(out_txt, target_host, rtype)
                 observations.append(
-                    DnsQueryObservation(
+                    self._build_observation(
+                        assessment_id=assessment_id,
+                        target_domain=target_host,
                         query_type=rtype,
                         query_name=target_host,
-                        dns_response=parsed_q["dns_response"],
-                        record_values=parsed_q["record_values"],
-                        records_detailed=parsed_q["records_detailed"],
-                        ttl=parsed_q["ttl"],
-                        nameserver=parsed_q["nameserver"],
-                        dnssec_info=parsed_q["dnssec_info"],
-                        query_status=parsed_q["query_status"],
+                        parsed=parsed_q,
+                        raw_text=out_txt,
                         duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
-                        error=err_txt if parsed_q["query_status"] == "error" and err_txt else None,
+                        timed_out=(res.status == "timed_out"),
+                        error_msg=res.error if res.status == "timed_out" else (err_txt if parsed_q["query_status"] == "error" and err_txt else None),
                     )
                 )
 
@@ -632,22 +811,74 @@ class DigService(BaseToolAdapter):
                 raw_log_sections.append(f"=== dig +dnssec {target_host} A ===\n{out_txt}")
                 parsed_ds = parse_dig_output(out_txt, target_host, "A")
                 observations.append(
-                    DnsQueryObservation(
+                    self._build_observation(
+                        assessment_id=assessment_id,
+                        target_domain=target_host,
                         query_type="A+DNSSEC",
                         query_name=target_host,
-                        dns_response="TIMEOUT" if res.status == "timed_out" else parsed_ds["dns_response"],
-                        record_values=parsed_ds["record_values"],
-                        records_detailed=parsed_ds["records_detailed"],
-                        ttl=parsed_ds["ttl"],
-                        nameserver=parsed_ds["nameserver"],
-                        dnssec_info=parsed_ds["dnssec_info"],
-                        query_status="timed_out" if res.status == "timed_out" else parsed_ds["query_status"],
+                        parsed=parsed_ds,
+                        raw_text=out_txt,
                         duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
-                        error=res.error if res.status == "timed_out" else (err_txt or None),
+                        timed_out=(res.status == "timed_out"),
+                        error_msg=res.error if res.status == "timed_out" else (err_txt or None),
                     )
                 )
 
-            # 3. dig +trace TARGET
+            # 3. DMARC Lookup (_dmarc.<domain> TXT)
+            if include_dmarc and not (cancel_event and cancel_event.is_set()):
+                dmarc_name = f"_dmarc.{target_host}"
+                q_start = time.perf_counter()
+                argv = [binary, "+time=3", "+tries=1", *ns_arg, dmarc_name, "TXT"]
+                res, red_cmd = await self.run_safe_command(
+                    argv, use_wsl_runtime=use_wsl, timeout=per_query_timeout, cancel_event=cancel_event
+                )
+                commands_executed.append(red_cmd)
+                out_txt, err_txt = self.decode_result_streams(res)
+                raw_log_sections.append(f"=== dig {dmarc_name} TXT ===\n{out_txt}")
+                parsed_dm = parse_dig_output(out_txt, dmarc_name, "TXT")
+                observations.append(
+                    self._build_observation(
+                        assessment_id=assessment_id,
+                        target_domain=target_host,
+                        query_type="DMARC",
+                        query_name=dmarc_name,
+                        parsed=parsed_dm,
+                        raw_text=out_txt,
+                        duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
+                        timed_out=(res.status == "timed_out"),
+                        error_msg=res.error if res.status == "timed_out" else (err_txt or None),
+                    )
+                )
+
+            # 4. Authorised/Provided DKIM Selector Lookups (<selector>._domainkey.<domain> TXT)
+            for sel in dkim_selectors:
+                if cancel_event and cancel_event.is_set():
+                    break
+                dkim_name = f"{sel}._domainkey.{target_host}"
+                q_start = time.perf_counter()
+                argv = [binary, "+time=3", "+tries=1", *ns_arg, dkim_name, "TXT"]
+                res, red_cmd = await self.run_safe_command(
+                    argv, use_wsl_runtime=use_wsl, timeout=per_query_timeout, cancel_event=cancel_event
+                )
+                commands_executed.append(red_cmd)
+                out_txt, err_txt = self.decode_result_streams(res)
+                raw_log_sections.append(f"=== dig {dkim_name} TXT ===\n{out_txt}")
+                parsed_dk = parse_dig_output(out_txt, dkim_name, "TXT")
+                observations.append(
+                    self._build_observation(
+                        assessment_id=assessment_id,
+                        target_domain=target_host,
+                        query_type=f"DKIM:{sel}",
+                        query_name=dkim_name,
+                        parsed=parsed_dk,
+                        raw_text=out_txt,
+                        duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
+                        timed_out=(res.status == "timed_out"),
+                        error_msg=res.error if res.status == "timed_out" else (err_txt or None),
+                    )
+                )
+
+            # 5. dig +trace TARGET
             if include_trace and not (cancel_event and cancel_event.is_set()):
                 q_start = time.perf_counter()
                 trace_timeout = max(per_query_timeout, 15.0)
@@ -656,25 +887,34 @@ class DigService(BaseToolAdapter):
                     argv, use_wsl_runtime=use_wsl, timeout=trace_timeout, cancel_event=cancel_event
                 )
                 commands_executed.append(red_cmd)
-                out_txt, err_txt = self.decode_result_streams(res)
+                out_txt, _ = self.decode_result_streams(res)
                 raw_log_sections.append(f"=== dig +trace {target_host} ===\n{out_txt}")
                 parsed_tr = parse_dig_trace_output(out_txt, target_host)
+                timed_out_no_data = res.status == "timed_out" and not parsed_tr["record_values"]
                 observations.append(
                     DnsQueryObservation(
+                        assessment_id=assessment_id,
+                        target_domain=target_host,
                         query_type="TRACE",
+                        dns_query_type="TRACE",
                         query_name=target_host,
-                        dns_response="TIMEOUT" if res.status == "timed_out" and not parsed_tr["record_values"] else parsed_tr["dns_response"],
+                        dns_response="TIMEOUT" if timed_out_no_data else parsed_tr["dns_response"],
                         record_values=parsed_tr["record_values"],
+                        dns_answer=parsed_tr["record_values"],
                         records_detailed=parsed_tr["hops"],
                         nameserver=parsed_tr["nameserver"],
+                        dnssec_status=parsed_tr["dnssec_status"],
                         dnssec_info=parsed_tr["dnssec_info"],
-                        query_status="timed_out" if res.status == "timed_out" and not parsed_tr["record_values"] else parsed_tr["query_status"],
+                        query_status="timed_out" if timed_out_no_data else parsed_tr["query_status"],
+                        execution_status="timed_out" if timed_out_no_data else parsed_tr["query_status"],
+                        raw_response=redact_text(out_txt)[:12000],
                         duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
-                        error=res.error if res.status == "timed_out" and not parsed_tr["record_values"] else None,
+                        error=res.error if timed_out_no_data else None,
+                        errors=[res.error] if (timed_out_no_data and res.error) else [],
                     )
                 )
 
-            # 4. Authorized Zone Transfer (AXFR) — ONLY when explicitly authorised
+            # 6. Authorized Zone Transfer (AXFR) — ONLY when explicitly authorised
             if scope.authorize_zone_transfer and not (cancel_event and cancel_event.is_set()):
                 ns_obs = next((o for o in observations if o.query_type == "NS"), None)
                 ns_targets = [ns.rstrip(".") for ns in (ns_obs.record_values if ns_obs else []) if ns.strip()][:2]
@@ -691,17 +931,15 @@ class DigService(BaseToolAdapter):
                     raw_log_sections.append(f"=== dig @{ns_host} {target_host} AXFR ===\n{out_txt}")
                     parsed_axfr = parse_dig_output(out_txt, target_host, "AXFR")
                     observations.append(
-                        DnsQueryObservation(
+                        self._build_observation(
+                            assessment_id=assessment_id,
+                            target_domain=target_host,
                             query_type=f"AXFR@{ns_host}",
                             query_name=target_host,
-                            dns_response=parsed_axfr["dns_response"],
-                            record_values=parsed_axfr["record_values"],
-                            records_detailed=parsed_axfr["records_detailed"][:50],
-                            ttl=parsed_axfr["ttl"],
-                            nameserver=ns_host,
-                            dnssec_info=parsed_axfr["dnssec_info"],
-                            query_status="timed_out" if res.status == "timed_out" else parsed_axfr["query_status"],
+                            parsed=parsed_axfr,
+                            raw_text=out_txt,
                             duration_ms=round((time.perf_counter() - q_start) * 1000, 2),
+                            timed_out=(res.status == "timed_out"),
                         )
                     )
 
@@ -720,16 +958,83 @@ class DigService(BaseToolAdapter):
                 errors=["DNS collection cancelled by user."],
             )
 
+        # Build structured DNS summary & hostname->IP resolution mapping
+        by_type = {o.query_type: o for o in observations}
+        ipv4_list = [target_host] if (is_ip and ":" not in target_host) else _extract_ip_literals(
+            by_type.get("A").record_values if "A" in by_type else [], 4
+        )
+        ipv6_list = [target_host] if (is_ip and ":" in target_host) else _extract_ip_literals(
+            by_type.get("AAAA").record_values if "AAAA" in by_type else [], 6
+        )
+        cname_chain: List[str] = []
+        for o_key in ("CNAME", "A", "AAAA"):
+            obs_c = by_type.get(o_key)
+            if obs_c:
+                for rd in obs_c.records_detailed:
+                    if rd.get("type") == "CNAME":
+                        cn = str(rd.get("value", "")).rstrip(".")
+                        if cn and cn not in cname_chain:
+                            cname_chain.append(cn)
+
+        if target_host in ("localhost", "localhost.localdomain") and not ipv4_list:
+            ipv4_list = ["127.0.0.1"]
+
+        a_rcode = by_type.get("A").dns_response if "A" in by_type else ""
+        resolution_failed = (not is_ip) and (len(ipv4_list) == 0 and len(ipv6_list) == 0)
+        resolution_error = (
+            f"DNS resolution for '{target_host}' returned no IPv4/IPv6 addresses (RCODE: {a_rcode or 'NO_ANSWER'})."
+            if resolution_failed
+            else None
+        )
+
+        dmarc_obs = by_type.get("DMARC")
+        dkim_obs_list = [o for o in observations if o.query_type.startswith("DKIM:")]
+
         evidence_files: List[str] = []
+        raw_combined = "\n\n".join(raw_log_sections)
         if raw_log_sections:
-            evidence_files.append(
-                self.write_evidence_file(assessment_id, "dig_raw.txt", "\n\n".join(raw_log_sections))
-            )
+            evidence_files.append(self.write_evidence_file(assessment_id, "dig_raw.txt", raw_combined))
 
         structured = {
+            "assessment_id": assessment_id,
             "target": target_host,
+            "target_domain": target_host,
             "is_ip_literal": is_ip,
             "zone_transfer_authorized": scope.authorize_zone_transfer,
+            "resolution_summary": {
+                "hostname": target_host,
+                "ipv4_addresses": ipv4_list,
+                "ipv6_addresses": ipv6_list,
+                "cname_chain": cname_chain,
+                "resolved": not resolution_failed,
+                "resolution_error": resolution_error,
+            },
+            "records_by_type": {
+                "A": ipv4_list,
+                "AAAA": ipv6_list,
+                "CNAME": cname_chain,
+                "MX": by_type["MX"].mx_records if "MX" in by_type else [],
+                "NS": by_type["NS"].record_values if "NS" in by_type else [],
+                "TXT": by_type["TXT"].record_values if "TXT" in by_type else [],
+                "SOA": by_type["SOA"].soa_record if "SOA" in by_type else None,
+                "CAA": by_type["CAA"].caa_records if "CAA" in by_type else [],
+                "DNSKEY": by_type["DNSKEY"].record_values if "DNSKEY" in by_type else [],
+                "DMARC": dmarc_obs.record_values if dmarc_obs else [],
+                "DKIM": {
+                    o.query_type.split(":", 1)[1]: o.record_values for o in dkim_obs_list
+                },
+            },
+            "dnssec_summary": {
+                "status": by_type["A+DNSSEC"].dnssec_status if "A+DNSSEC" in by_type else "not_checked",
+                "ad_flag": bool(by_type["A+DNSSEC"].dnssec_info.get("ad_flag")) if "A+DNSSEC" in by_type else False,
+                "rrsig_present": bool(by_type["A+DNSSEC"].dnssec_info.get("rrsig_present")) if "A+DNSSEC" in by_type else False,
+                "dnskey_count": len(by_type["DNSKEY"].record_values) if "DNSKEY" in by_type else 0,
+            },
+            "dkim_note": (
+                f"Queried {len(dkim_selectors)} explicit DKIM selector(s): {', '.join(dkim_selectors)}."
+                if dkim_selectors
+                else "No DKIM selector specified; DKIM records require an explicit or discovered selector name (<selector>._domainkey)."
+            ),
             "queries": [obs.model_dump() for obs in observations],
             "total_queries": len(observations),
         }

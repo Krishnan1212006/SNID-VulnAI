@@ -25,6 +25,7 @@ from app.services.tools import (
     TOOL_ADAPTER_REGISTRY,
     ToolInputValidationError,
     get_applicable_tools,
+    web_discovery_service,
 )
 from app.services.tools.art_service import BUILTIN_MODEL_IDS
 
@@ -44,6 +45,14 @@ class AssessmentCreateRequest(BaseModel):
     include_network_recon: bool = Field(
         default=False,
         description="Also run Nmap and dig reconnaissance when assessing a network-hosted AI or web endpoint.",
+    )
+    enable_web_discovery: bool = Field(
+        default=False,
+        description="Run separate authorised Website-Wide URL & Endpoint Discovery stage correlated with Nmap/dig.",
+    )
+    web_discovery_config: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional configuration for Web Discovery (max_pages, enable_gobuster).",
     )
     run_synchronously: bool = Field(
         default=False,
@@ -72,14 +81,17 @@ async def _safe_audit(user_id: Any, action: str, details: Dict[str, Any]) -> Non
 
 @router.get("/tools/status")
 async def get_tools_status(current_user: dict = Depends(get_current_user)):
-    """Return live availability, version, runtime, and supported target types for all 7 tools."""
+    """Return live availability, version, runtime, and supported target types for all 7 tools + Web Discovery stage."""
     statuses = await assessment_orchestrator.check_all_tools_availability()
     for name, adapter in TOOL_ADAPTER_REGISTRY.items():
         if name in statuses:
             statuses[name]["supported_target_types"] = list(adapter.supported_target_types)
 
+    web_stage_status = await web_discovery_service.check_status()
+
     return {
         "tools": statuses,
+        "web_discovery_stage": web_stage_status,
         "target_type_matrix": {
             tt: get_applicable_tools(tt)  # type: ignore[arg-type]
             for tt in ("domain", "network_host", "web_application", "llm_endpoint", "rag_pipeline", "ml_classifier")
@@ -102,6 +114,8 @@ async def create_assessment(
             selected_tools=payload.selected_tools,
             tool_configs=payload.tool_configs,
             include_network_recon=payload.include_network_recon,
+            enable_web_discovery=payload.enable_web_discovery,
+            web_discovery_config=payload.web_discovery_config,
             run_synchronously=payload.run_synchronously,
         )
     except ScopeAuthorizationError as exc:

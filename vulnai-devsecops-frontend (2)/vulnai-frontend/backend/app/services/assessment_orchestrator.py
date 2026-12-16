@@ -52,6 +52,7 @@ from app.services.tools import (
     ToolInputValidationError,
     compute_severity_distribution,
     get_applicable_tools,
+    web_discovery_service,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,8 +132,9 @@ class AssessmentOrchestrator:
                 if net_tool not in applicable:
                     applicable.insert(0, net_tool)
 
+        exec_order: Tuple[ToolName, ...] = ("dig", "nmap", "garak", "pyrit", "promptfoo", "giskard", "art")
         if not selected_tools:
-            return applicable
+            return [t for t in exec_order if t in applicable]
 
         invalid = [t for t in selected_tools if t not in applicable]
         if invalid:
@@ -140,8 +142,8 @@ class AssessmentOrchestrator:
                 f"Selected tool(s) {invalid} are not compatible with target_type='{scope.target_type}'. "
                 f"Applicable tools: {applicable}."
             )
-        # Preserve deterministic ordering: Network/DNS first, then AI security tools
-        ordered: List[ToolName] = [t for t in ("nmap", "dig", "garak", "pyrit", "promptfoo", "giskard", "art") if t in selected_tools]
+        # Preserve deterministic ordering: dig DNS resolution FIRST, then Nmap, then AI security tools
+        ordered: List[ToolName] = [t for t in exec_order if t in selected_tools]
         return ordered
 
     @staticmethod
@@ -266,6 +268,8 @@ class AssessmentOrchestrator:
         selected_tools: Optional[List[ToolName]] = None,
         tool_configs: Optional[Dict[str, Dict[str, Any]]] = None,
         include_network_recon: bool = False,
+        enable_web_discovery: bool = False,
+        web_discovery_config: Optional[Dict[str, Any]] = None,
         run_synchronously: bool = False,
     ) -> Dict[str, Any]:
         """Validate target & scope, create owner-isolated assessment record, and launch workflow."""
@@ -312,6 +316,10 @@ class AssessmentOrchestrator:
             for t in tools_to_run
         }
 
+        run_web_stage = bool(enable_web_discovery) and (
+            scope.target_type in ("domain", "web_application", "network_host") or include_network_recon
+        )
+
         doc: Dict[str, Any] = {
             "assessment_id": assessment_id,
             "owner_id": str(owner_id),
@@ -322,6 +330,10 @@ class AssessmentOrchestrator:
             "applicable_tools": tools_to_run,
             "tool_configs": configs,
             "include_network_recon": include_network_recon,
+            "enable_web_discovery": run_web_stage,
+            "web_discovery_config": web_discovery_config or {},
+            "web_discovery": None,
+            "recon_correlation": None,
             "status": "running",
             "progress": 5,
             "created_at": now_iso,
@@ -349,11 +361,31 @@ class AssessmentOrchestrator:
         self._active_jobs[assessment_id] = live_job
 
         if run_synchronously:
-            await self._execute_workflow(assessment_id, str(owner_id), scope, tools_to_run, configs, include_network_recon, live_job)
+            await self._execute_workflow(
+                assessment_id,
+                str(owner_id),
+                scope,
+                tools_to_run,
+                configs,
+                include_network_recon,
+                run_web_stage,
+                web_discovery_config or {},
+                live_job,
+            )
             return await self.get_assessment(assessment_id, str(owner_id))  # type: ignore[return-value]
 
         live_job.task = asyncio.create_task(
-            self._execute_workflow(assessment_id, str(owner_id), scope, tools_to_run, configs, include_network_recon, live_job)
+            self._execute_workflow(
+                assessment_id,
+                str(owner_id),
+                scope,
+                tools_to_run,
+                configs,
+                include_network_recon,
+                run_web_stage,
+                web_discovery_config or {},
+                live_job,
+            )
         )
         return doc
 
@@ -365,6 +397,8 @@ class AssessmentOrchestrator:
         tools_to_run: List[ToolName],
         configs: Dict[str, Dict[str, Any]],
         include_network_recon: bool,
+        run_web_stage: bool,
+        web_discovery_config: Dict[str, Any],
         live_job: LiveAssessmentJob,
     ) -> None:
         t0 = time.perf_counter()
@@ -374,7 +408,9 @@ class AssessmentOrchestrator:
 
         all_findings: List[AssessmentFinding] = []
         workflow_errors: List[str] = []
-        total_tools = max(1, len(tools_to_run))
+        total_steps = max(1, len(tools_to_run) + (1 if run_web_stage else 0))
+        dig_resolution: Optional[Dict[str, Any]] = None
+        nmap_structured: Optional[Dict[str, Any]] = None
 
         try:
             async with self._semaphore:
@@ -386,28 +422,27 @@ class AssessmentOrchestrator:
                     doc["tool_runs"][t_name]["status"] = "running"
                     doc["tool_runs"][t_name]["started_at"] = self._utc_now_iso()
                     doc["tool_runs"][t_name]["progress"] = 20
-                    doc["progress"] = int(round((idx / total_tools) * 85)) + 5
+                    doc["progress"] = int(round((idx / total_steps) * 85)) + 5
                     await self._persist_assessment(doc)
 
                     adapter = TOOL_ADAPTER_REGISTRY[t_name]
-                    t_cfg = configs.get(t_name, {})
+                    t_cfg = dict(configs.get(t_name, {}))
+                    if t_name == "nmap" and dig_resolution is not None and "pre_resolved_dns" not in t_cfg:
+                        t_cfg["pre_resolved_dns"] = dig_resolution
+
                     exec_scope = (
                         scope.model_copy(update={"target_type": "domain"})
                         if (include_network_recon and t_name in ("nmap", "dig") and scope.target_type in ("llm_endpoint", "rag_pipeline"))
                         else scope
                     )
 
-                    try:
-                        res: ToolExecutionResult = await adapter.execute(
-                            assessment_id=assessment_id,
-                            scope=exec_scope,
-                            config=t_cfg,
-                            cancel_event=live_job.cancel_event,
+                    # If dig ran before nmap and DNS resolution failed completely, do not launch invalid Nmap scan
+                    if t_name == "nmap" and dig_resolution is not None and not dig_resolution.get("resolved", True):
+                        dns_err = dig_resolution.get("resolution_error") or (
+                            f"DNS resolution failed for '{scope.target}'; skipping Nmap network scan."
                         )
-                    except Exception as exc:
-                        logger.exception("Unhandled error in adapter %s", t_name)
                         res = ToolExecutionResult(
-                            tool_name=t_name,
+                            tool_name="nmap",
                             assessment_id=assessment_id,
                             target=scope.target,
                             status="failed",
@@ -416,8 +451,36 @@ class AssessmentOrchestrator:
                             finished_at=self._utc_now_iso(),
                             duration_seconds=0.0,
                             progress=100,
-                            errors=[str(exc)],
+                            structured_data={"hostname_ip_mapping": dig_resolution},
+                            errors=[dns_err],
                         )
+                    else:
+                        try:
+                            res = await adapter.execute(
+                                assessment_id=assessment_id,
+                                scope=exec_scope,
+                                config=t_cfg,
+                                cancel_event=live_job.cancel_event,
+                            )
+                        except Exception as exc:
+                            logger.exception("Unhandled error in adapter %s", t_name)
+                            res = ToolExecutionResult(
+                                tool_name=t_name,
+                                assessment_id=assessment_id,
+                                target=scope.target,
+                                status="failed",
+                                version=None,
+                                started_at=doc["tool_runs"][t_name]["started_at"] or self._utc_now_iso(),
+                                finished_at=self._utc_now_iso(),
+                                duration_seconds=0.0,
+                                progress=100,
+                                errors=[str(exc)],
+                            )
+
+                    if t_name == "dig" and isinstance(res.structured_data, dict):
+                        dig_resolution = res.structured_data.get("resolution_summary")
+                    elif t_name == "nmap" and isinstance(res.structured_data, dict):
+                        nmap_structured = res.structured_data
 
                     all_findings.extend(res.findings)
                     if res.errors:
@@ -439,8 +502,60 @@ class AssessmentOrchestrator:
                         "evidence_files": res.evidence_files,
                         "structured_data": res.structured_data,
                     }
-                    doc["progress"] = int(round(((idx + 1) / total_tools) * 85)) + 5
+                    doc["progress"] = int(round(((idx + 1) / total_steps) * 85)) + 5
                     await self._persist_assessment(doc)
+
+                # Separate Website-Wide URL Discovery Stage (never passes discovered paths to Nmap)
+                resolved_ips: List[str] = []
+                if nmap_structured and nmap_structured.get("resolved_addresses"):
+                    resolved_ips = list(nmap_structured["resolved_addresses"])
+                elif dig_resolution:
+                    resolved_ips = list(dig_resolution.get("ipv4_addresses", [])) + list(
+                        dig_resolution.get("ipv6_addresses", [])
+                    )
+
+                if run_web_stage and not live_job.cancel_event.is_set():
+                    dns_ok = dig_resolution.get("resolved", True) if dig_resolution else True
+                    if dns_ok:
+                        try:
+                            web_res, web_findings = await web_discovery_service.discover(
+                                assessment_id=assessment_id,
+                                scope=scope,
+                                resolved_ips=resolved_ips,
+                                nmap_structured=nmap_structured,
+                                config=web_discovery_config,
+                                cancel_event=live_job.cancel_event,
+                            )
+                            doc["web_discovery"] = web_res.model_dump()
+                            all_findings.extend(web_findings)
+                            for w_err in web_res.errors:
+                                workflow_errors.append(f"[web_discovery] {w_err}")
+                        except Exception as exc:
+                            logger.exception("Web discovery stage failed")
+                            workflow_errors.append(f"[web_discovery] {exc}")
+                    else:
+                        doc["web_discovery"] = {
+                            "status": "skipped",
+                            "errors": ["Skipped Web Discovery because DNS resolution failed for target."],
+                            "endpoints": [],
+                            "total_discovered": 0,
+                        }
+
+                # Build Hostname <-> IP <-> Service <-> Web Endpoint Correlation Summary
+                if dig_resolution or nmap_structured or doc.get("web_discovery"):
+                    fw_vis = (nmap_structured or {}).get("firewall_visibility", {})
+                    doc["recon_correlation"] = {
+                        "target_hostname": doc.get("normalized_target") or scope.target,
+                        "resolved_ipv4": (dig_resolution or {}).get("ipv4_addresses")
+                        or (nmap_structured or {}).get("hostname_ip_mapping", {}).get("ipv4_addresses", []),
+                        "resolved_ipv6": (dig_resolution or {}).get("ipv6_addresses")
+                        or (nmap_structured or {}).get("hostname_ip_mapping", {}).get("ipv6_addresses", []),
+                        "cname_chain": (dig_resolution or {}).get("cname_chain", []),
+                        "reachable_services": fw_vis.get("reachable_services", []),
+                        "http_services": (nmap_structured or {}).get("http_metadata", []),
+                        "tls_certificates": (nmap_structured or {}).get("tls_metadata", []),
+                        "discovered_web_endpoints_count": (doc.get("web_discovery") or {}).get("total_discovered", 0),
+                    }
 
             prioritised, correlations = self.correlate_and_prioritise_findings(all_findings)
             remediation_plan = self.generate_remediation_recommendations(

@@ -29,6 +29,7 @@ from app.services.tools.giskard_service import GiskardService, giskard_service, 
 from app.services.tools.nmap_service import NmapService, nmap_service, parse_nmap_xml
 from app.services.tools.promptfoo_service import PromptfooService, promptfoo_service, parse_promptfoo_output
 from app.services.tools.pyrit_service import PyritService, pyrit_service, parse_pyrit_results
+from app.services.tools.web_discovery_service import WebDiscoveryService, web_discovery_service
 
 TOOL_ADAPTER_REGISTRY: Dict[ToolName, BaseToolAdapter] = {
     "nmap": nmap_service,
@@ -81,4 +82,6 @@ __all__ = [
     "ArtService",
     "art_service",
     "run_art_nids_evaluation",
+    "WebDiscoveryService",
+    "web_discovery_service",
 ]

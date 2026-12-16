@@ -54,6 +54,14 @@ ToolName = Literal[
     "art",
     "nmap",
     "dig",
+    "web_discovery",
+]
+NmapScanProfile = Literal[
+    "fast",
+    "standard",
+    "full_tcp",
+    "ack_firewall",
+    "advanced",
 ]
 
 _VERIFIED_REF_RE = re.compile(r"^(?:CVE-\d{4}-\d{4,7}|CWE-\d{1,5})$", re.IGNORECASE)
@@ -151,6 +159,10 @@ class AssessmentTargetScope(BaseModel):
     enable_os_detection: bool = Field(
         default=False,
         description="Permit Nmap OS fingerprinting (-O) where privileges allow",
+    )
+    authorize_advanced_scan: bool = Field(
+        default=False,
+        description="Explicit authorization to run Nmap advanced scan (-A: OS, version, default scripts, traceroute)",
     )
     notes: Optional[str] = Field(default=None, max_length=1000)
 
@@ -291,12 +303,17 @@ class NmapPortObservation(BaseModel):
     port: int
     protocol: str = "tcp"
     state: str
+    target_ip: str = ""
     reason: str = ""
     reason_ttl: Optional[int] = None
     service: str = ""
     product: str = ""
     version: str = ""
     extrainfo: str = ""
+    banner: str = ""
+    detection_method: str = "table"
+    detection_confidence: int = 3
+    potentially_outdated_note: Optional[str] = None
     cpe: List[str] = Field(default_factory=list)
     scripts: Dict[str, str] = Field(default_factory=dict)
 
@@ -307,16 +324,19 @@ class FirewallVisibilityReport(BaseModel):
     from the scanner's network vantage point.
     """
 
+    scanner_network_position: str = "local_scanner_vantage"
     scanner_position_note: str = Field(
         default=(
             "External scanning only reveals port and service states visible from the scanner's "
-            "current network position. Nmap does not bypass firewalls. When deeper internal visibility "
-            "is required, run an approved internal scan from an authorized management subnet or "
-            "correlate with owner-provided firewall telemetry."
+            "current network position. Nmap does not bypass firewalls, and ACK scan 'unfiltered' "
+            "responses only indicate probes were not dropped by a stateful filter—not that a port is open. "
+            "When deeper internal visibility is required, run an approved internal scan from an authorized "
+            "management subnet or correlate with owner-provided firewall telemetry."
         )
     )
     host_state: str = "unknown"
     host_reason: str = ""
+    total_ports_scanned: int = 0
     open_ports: List[NmapPortObservation] = Field(default_factory=list)
     closed_ports: List[NmapPortObservation] = Field(default_factory=list)
     filtered_ports: List[NmapPortObservation] = Field(default_factory=list)
@@ -334,23 +354,88 @@ class FirewallVisibilityReport(BaseModel):
         default_factory=list,
         description="Services confirmed reachable from the scanner's network position",
     )
+    ack_scan_performed: bool = False
+    ack_unfiltered_ports: List[int] = Field(default_factory=list)
+    ack_filtered_ports: List[int] = Field(default_factory=list)
+    firewall_observations: List[str] = Field(default_factory=list)
+
+
+class CommonNmapResult(BaseModel):
+    """Canonical Nmap scan result structure storing complete host, port, web, TLS, OS, and XML metadata."""
+
+    assessment_id: str
+    target_hostname: str
+    target_ip: str = ""
+    target_ips: List[str] = Field(default_factory=list)
+    hostname_ip_mapping: Dict[str, Any] = Field(default_factory=dict)
+    scan_profile: NmapScanProfile = "standard"
+    scan_arguments: List[str] = Field(default_factory=list)
+    tool_version: Optional[str] = None
+    scan_start_time: str = ""
+    scan_finish_time: str = ""
+    scan_duration: float = 0.0
+    host_status: Dict[str, Any] = Field(default_factory=dict)
+    total_ports_scanned: int = 0
+    ports: List[NmapPortObservation] = Field(default_factory=list)
+    os_detection: Dict[str, Any] = Field(default_factory=dict)
+    http_metadata: List[Dict[str, Any]] = Field(default_factory=list)
+    tls_metadata: List[Dict[str, Any]] = Field(default_factory=list)
+    firewall_visibility: FirewallVisibilityReport = Field(default_factory=FirewallVisibilityReport)
+    traceroute: List[Dict[str, Any]] = Field(default_factory=list)
+    raw_xml_location: str = ""
+    raw_nmap_location: str = ""
+    raw_gnmap_location: str = ""
+    execution_status: str = "completed"
+    errors: List[str] = Field(default_factory=list)
 
 
 class DnsQueryObservation(BaseModel):
-    """Structured DNS intelligence record collected by dig_service."""
+    """Common dig DNS intelligence record (supports both canonical and legacy keys)."""
 
+    assessment_id: str = ""
+    target_domain: str = ""
     query_type: str
+    dns_query_type: str = ""
     query_name: str
     dns_response: str = Field(default="", description="DNS RCODE status such as NOERROR, NXDOMAIN, SERVFAIL")
     record_values: List[str] = Field(default_factory=list)
+    dns_answer: List[str] = Field(default_factory=list)
     records_detailed: List[Dict[str, Any]] = Field(default_factory=list)
+    mx_records: List[Dict[str, Any]] = Field(default_factory=list)
+    soa_record: Optional[Dict[str, Any]] = None
+    caa_records: List[Dict[str, Any]] = Field(default_factory=list)
     ttl: Optional[int] = None
     nameserver: Optional[str] = None
+    dnssec_status: str = "unsigned"
     dnssec_info: Dict[str, Any] = Field(default_factory=dict)
     query_timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     query_status: Literal["completed", "empty", "nxdomain", "error", "timed_out", "skipped"] = "completed"
+    execution_status: str = "completed"
+    raw_response: str = ""
     duration_ms: float = 0.0
     error: Optional[str] = None
+    errors: List[str] = Field(default_factory=list)
+
+
+class WebDiscoveryResult(BaseModel):
+    """Separate Website-Wide URL & Endpoint Discovery Result correlated with Nmap/dig."""
+
+    assessment_id: str
+    target_hostname: str
+    base_url: str = ""
+    resolved_ips: List[str] = Field(default_factory=list)
+    correlated_services: List[Dict[str, Any]] = Field(default_factory=list)
+    engines_used: List[str] = Field(default_factory=list)
+    wildcard_routing_detected: bool = False
+    wildcard_note: str = ""
+    total_discovered: int = 0
+    endpoints: List[Dict[str, Any]] = Field(default_factory=list)
+    scope_skipped_urls: int = 0
+    started_at: str = ""
+    finished_at: str = ""
+    duration_seconds: float = 0.0
+    status: str = "completed"
+    errors: List[str] = Field(default_factory=list)
 
 
 class ToolAvailabilityStatus(BaseModel):
