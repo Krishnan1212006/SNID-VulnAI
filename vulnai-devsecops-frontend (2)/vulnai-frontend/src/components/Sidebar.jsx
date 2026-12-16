@@ -15,7 +15,8 @@ import {
   ClipboardList,
   Cpu,
   History,
-  Globe
+  Globe,
+  BrainCircuit
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 
@@ -28,6 +29,7 @@ const NAV_SECTIONS = [
     label: "Web Security",
     items: [
       { to: "/scan", label: "New Scan", icon: ScanLine },
+      { to: "/security-assessments", label: "AI & Recon Suite", icon: BrainCircuit },
       { to: "/last-scan", label: "Last Scan Records", icon: History },
       { to: "/domain-assessment", label: "Domain Assessment", icon: Globe },
       { to: "/vulnerabilities", label: "Vulnerabilities", icon: ShieldAlert },
